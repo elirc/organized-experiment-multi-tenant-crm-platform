@@ -110,6 +110,7 @@ What engineers notice differently:
    Added React Query hooks, demo login UI, workspace dashboard, lead intake form, tables, and pipeline board.
 6. Quality gates
    Added targeted tests, seed script, and build verification.
+   *Verification note:* the repo contains four tests with one assertion block each and the seed script. It contains no CI configuration and no build log, so "build verification" cannot be confirmed from the repository. `tsconfig.tsbuildinfo` is tracked, which shows `tsc` ran at some point but says nothing about the result.
 
 ## PR-like slices
 
@@ -191,3 +192,68 @@ Reviewer focus:
 - `src/hooks/useLeads.ts`: verify mutations invalidate the right cache keys after server writes.
 - `src/lib/http/client.ts`: verify client parsing matches the server's `{ data }` / `{ error }` contract.
 What a junior reviewer might miss: React Query hooks are part of the request architecture, not just frontend convenience code.
+
+---
+
+## Retrospective: did each decision hold up in the code?
+
+This section checks every decision and reviewer focus above against the code as committed. Each verdict cites the line that settles it.
+
+### Stage 1 decision (shared schema + app-layer scoping)
+
+- **Held:** every tenant-owned model has `organizationId` (`prisma/schema.prisma`, for example lines 337, 377, 406, 442) and an index that leads with it (for example lines 370-372). Every repository read by a client-supplied id is scoped (audit table in `docs/architecture/auth-and-tenant-isolation.md`).
+- **Did not hold:** the stated cost of this option was "every query must remember the tenant filter". The code remembered the filter on queries but not on *references*. Writes accept foreign IDs from other tenants (`activityService.ts:64-67`, `dealService.ts:145-147`, `contactService.ts:78-79`, `leadService.ts:115`), and the schema's single-column FKs let them through. Option 2 (RLS) would not have caught this either. Composite foreign keys `(organizationId, id)` would have.
+- **"Designing the seams so PostgreSQL RLS could be added later":** there is no such seam in the code: no per-request `SET` of a tenant setting, no Prisma client extension, no raw SQL. The closest thing is that every repository receives `ctx`, so a future RLS setup would have a place to hook in.
+
+### Stage 2 decision (`User` + `Membership`)
+
+- **Held:** role lives on `Membership` (`schema.prisma:219`); `getOptionalSession()` reloads it on every request (`src/lib/auth/session.ts:75-92`); platform role is a separate `User.platformRole` (`schema.prisma:205`).
+- **Not yet exercised:** multi-org users. The UI never sends `organizationId` to demo login (`demo-login-card.tsx:27-31`), and there is no org-switch endpoint, so the extra flexibility is designed in but unused.
+
+### Stage 3 decision (thin routes, services, repositories)
+
+- **Held:** all 29 handlers follow guard → parse → service, and none is longer than 14 lines (the longest is `org/users/[membershipId]/route.ts:15-28`). Transactions live in services (list in `docs/learning/concepts-demonstrated.md`).
+- **Exceptions:** three routes call repositories directly with the root client (`org/invitations/route.ts:21`, `org/users/route.ts:19`, `pipelines/route.ts:19`). Reporting and workspace bootstrap call Prisma directly from the service (`reportingService.ts:27-72`, `organizationService.ts:114-127`).
+
+### Slice 1 reviewer focus
+
+- "verify every tenant-owned model carries `organizationId`": yes. `AuditLog.organizationId` and `AsyncJob.organizationId` are nullable (`schema.prisma:560`, `631`) on purpose, for platform events.
+- "verify session claims are reloaded from the database": yes (`session.ts:75-117`). Only `sub` and `activeMembershipId` are trusted from the token.
+- "verify tenant scoping helpers fail closed": `requireTenantContext` does (`tenantContext.ts:13-15`). `withTenantScope` cannot fail, because it always writes `ctx.tenantId`, and `ctx.tenantId` is typed `string` on `OrgRequestContext` (`src/types/context.ts:9-12`). The helper that *would* fail closed on references, `assertSameTenant` (`tenantContext.ts:31-36`), was written and never wired in.
+
+### Slice 2 reviewer focus
+
+- "transaction boundaries and the last admin guard": `createOrganization` and `inviteUser` are transactional; `updateMembership` is **not** (`organizationService.ts:191-236`), and its guard misses `status: "INVITED"` (lines 198-201).
+- "permission enforcement happens before validation and service calls": yes (`org/invitations/route.ts:27-29`), and `tests/permissionEnforcement.test.ts` covers the `POST`.
+- "actor user and actor membership are both preserved": yes for org events (`auditService.ts:34-43`).
+- "Invitation side effects need durable job records": the job record is durable (`organizationService.ts:166-175`), but the runner treats `INVITATION_NOTIFICATION` as a no-op (`jobService.ts:105-109`). No email is ever sent, and there is no accept-invitation route, so the invitation flow ends at a database row.
+
+### Slice 3 reviewer focus
+
+- "allowed status transitions and transactional conversion": transitions are enforced in `transitionStatus` only; conversion is transactional (`leadService.ts:214`) but uses its own status rule (line 226) that admits `WORKING`.
+- "every read/write path is tenant-scoped": yes for `leadRepository` (`leadRepository.ts:13-95`).
+- "conversion payload rules line up with service expectations": yes. The refine (`leadSchemas.ts:51-53`) and the service condition (`leadService.ts:260`) both require title and value.
+- "guard against re-converting": yes, twice: `convertedContact` check (`leadService.ts:221-223`) and `Contact.sourceLeadId @unique` (`schema.prisma:381`). The same unique key also lets *another* contact create (or another tenant) block a conversion (see `docs/architecture/domain-model.md`).
+
+### Slice 4 reviewer focus
+
+- "stage-to-status derivation and pipeline/stage compatibility": yes (`dealService.ts:82-90`, `130-135`).
+- "request path queues work instead of synchronous file generation": yes, but the worker does not generate a file either (`jobService.ts:33-44`).
+- "job status transitions and error handling": transitions exist; error handling marks `FAILED` with the message (`jobService.ts:118-125`). No retry, no atomic claim, no transaction around import rows.
+
+### Slice 5 reviewer focus
+
+- "UI stays thin": yes. `workspace-shell.tsx` composes hooks (lines 24-30) and contains no business rules.
+- "mutations invalidate the right cache keys": `useCreateLead` invalidates `leads` and `dashboard` (`useLeads.ts:24-29`); `useLeadConvert` invalidates four keys (`useLeads.ts:42-49`), but it has no caller.
+- "client parsing matches the server's contract": yes. `apiFetch` returns `payload.data` and throws `payload.error.message` (`src/lib/http/client.ts:17-23`).
+
+## What a next slice would have to include
+
+Derived from the gaps above, in the order they affect tenant safety:
+
+1. Tenant-check every client-supplied foreign key on create (four services), or move to composite FKs.
+2. Give `/api/org/me` a permission, or trim its payload to what every role may see.
+3. Gate `demo-login` behind an environment check and add a real credential.
+4. Wrap `updateMembership` in a transaction and include `INVITED` in the last-admin guard.
+5. Make the job runner claim jobs atomically (`updateMany where status = QUEUED`, then check the count) and run each import in a transaction with audit rows.
+6. Map Prisma `P2002`/`P2003` errors to `409`/`422` in `errorResponse()`.
